@@ -169,6 +169,21 @@ create table api_budget (
 -- ------------------------------------------------------------------- RLS ----
 -- Belt and braces: the query layer always filters by org_id, and RLS catches
 -- the day someone forgets. Set with: select set_config('app.org_id', $1, true)
+--
+-- DEPLOYMENT: the app MUST connect as a role that is neither superuser nor the
+-- owner of these tables, and does not hold BYPASSRLS. All three bypass RLS
+-- outright, force-enabled or not — verified locally: as superuser every tenant's
+-- rows stayed visible despite these policies. Managed Postgres hands you an
+-- owner role by default, so this is a step you have to take deliberately:
+--
+--   create role dispatch_app login password '...';
+--   grant usage on schema public to dispatch_app;
+--   grant select, insert, update, delete on all tables in schema public to dispatch_app;
+--   alter default privileges in schema public
+--     grant select, insert, update, delete on tables to dispatch_app;
+--
+-- nullif() below makes an unscoped query return zero rows instead of throwing
+-- on ''::uuid — fail closed, but cleanly.
 
 alter table brands            enable row level security;
 alter table ad_accounts       enable row level security;
@@ -190,8 +205,12 @@ begin
     -- %I quotes the identifier, so '%I_tenant' would emit "brands"_tenant.
     -- Build the policy name first, then pass it through %I intact.
     execute format(
-      'create policy %I on %I using (org_id = current_setting(''app.org_id'', true)::uuid)',
+      'create policy %I on %I using (org_id = nullif(current_setting(''app.org_id'', true), '''')::uuid)',
       t || '_tenant', t
     );
+    -- Postgres exempts a table's OWNER from its own RLS policies unless forced.
+    -- Managed Postgres hands you an owner role by default, so without this the
+    -- policies above are decoration: every query sees every tenant's rows.
+    execute format('alter table %I force row level security', t);
   end loop;
 end $$;

@@ -37,7 +37,33 @@ src/workflows/             Nightly sync, weekly memo
 npm install
 cp .env.example .env.local     # fill in, then:
 openssl rand -base64 32        # -> TOKEN_ENCRYPTION_KEY
+```
+
+`npm run db:push` reads `DATABASE_URL` from the **shell**, not `.env.local`
+(npm scripts don't load it — that's Next.js at runtime). Export it first:
+
+```bash
+export DATABASE_URL='postgres://dispatch_app:...@host/dispatch'
 npm run db:push
+```
+
+### Local Postgres
+
+```bash
+brew services start postgresql@17
+createdb dispatch
+psql -v ON_ERROR_STOP=1 postgres://localhost/dispatch -f db/schema.sql
+
+# The app must NOT connect as a superuser or table owner — both bypass RLS.
+psql postgres://localhost/dispatch <<'SQL'
+create role dispatch_app login password 'localtest';
+grant usage on schema public to dispatch_app;
+grant select, insert, update, delete on all tables in schema public to dispatch_app;
+alter default privileges in schema public
+  grant select, insert, update, delete on tables to dispatch_app;
+SQL
+
+export DATABASE_URL='postgres://dispatch_app:localtest@localhost/dispatch'
 npm run dev
 ```
 
@@ -51,6 +77,14 @@ limits from observed `x-app-usage` headers; don't guess upward.
 **Business verification is the critical path.** It's paperwork, not code, and
 it's slow. File in week one. Standard Access carries the beta indefinitely, so
 review gates GA rather than progress.
+
+**RLS is off unless you connect as the right role.** Postgres exempts superusers,
+`BYPASSRLS` roles, and table owners from row-level security — the last one even
+with `force row level security` set. Managed Postgres hands you an owner role by
+default, so connecting with the string it gives you makes every tenant policy in
+`schema.sql` decoration. Verified locally: as superuser, both tenants' rows were
+visible; as `dispatch_app`, each org saw only its own and an unscoped query
+returned zero rows.
 
 **Ad names are untrusted input reaching a tool-using agent.** They're written by
 people outside the customer's org. `tools.ts` fences everything Meta-sourced and
