@@ -7,7 +7,7 @@ would write — what's at cruising altitude, what's in turbulence and why, what 
 consolidate, what to scale, what to leave alone. Read-only, once a week, in
 prose that cites its own numbers.
 
-Full plan, architecture and phase gates: `docs/build-plan.html`.
+Full plan, architecture and phase gates are kept outside this repo.
 
 ## Phase 1 scope
 

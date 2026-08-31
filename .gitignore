@@ -5,3 +5,6 @@ node_modules/
 *.tsbuildinfo
 .DS_Store
 /.swc
+
+# Strategy docs live outside the repo (~/dispatch-private)
+docs/build-plan.html
