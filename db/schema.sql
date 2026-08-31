@@ -140,6 +140,26 @@ create table memo_findings (
 
 create index memo_findings_memo_idx on memo_findings (memo_id);
 
+-- ------------------------------------------------------- pending connects ----
+
+-- Holds the exchanged token between the OAuth callback and the account picker.
+-- The alternative is a live Meta credential in a cookie or a hidden form field,
+-- which puts it in the browser and in logs. Rows are short-lived and swept by
+-- the nightly cron.
+create table pending_connections (
+  id                uuid primary key default gen_random_uuid(),
+  org_id            uuid not null references organizations(id) on delete cascade,
+  ciphertext        bytea not null,
+  iv                bytea not null,
+  auth_tag          bytea not null,
+  expires_at        timestamptz not null,
+  token_expires_at  timestamptz,
+  discovered        jsonb not null default '[]'::jsonb,
+  created_at        timestamptz not null default now()
+);
+
+create index pending_connections_expiry_idx on pending_connections (expires_at);
+
 -- ------------------------------------------------------------ operations ----
 
 create table sync_runs (
@@ -194,13 +214,14 @@ alter table creatives         enable row level security;
 alter table memos             enable row level security;
 alter table memo_findings     enable row level security;
 alter table sync_runs         enable row level security;
+alter table pending_connections enable row level security;
 
 do $$
 declare t text;
 begin
   foreach t in array array[
     'brands','ad_accounts','meta_credentials','entities','insights_daily',
-    'creatives','memos','memo_findings','sync_runs'
+    'creatives','memos','memo_findings','sync_runs','pending_connections'
   ] loop
     -- %I quotes the identifier, so '%I_tenant' would emit "brands"_tenant.
     -- Build the policy name first, then pass it through %I intact.

@@ -28,6 +28,9 @@ src/lib/meta/oauth.ts      Connect flow, ads_read only, token expiry tracking
 src/lib/agent/schema.ts    Closed finding set + citation shape
 src/lib/agent/tools.ts     Five read-only, tenant-bound tools
 src/lib/agent/memo.ts      Two-pass generation + citation validation
+src/lib/auth.ts            Clerk org -> tenant uuid, signed OAuth state
+src/app/                   Account list, connect picker, memo reader
+src/app/api/meta/          OAuth connect / callback / link
 src/workflows/             Durable workflows: nightly sync, weekly memo
 src/app/api/cron/          Fan-out routes that start the runs
 vercel.json                Cron schedule (sync 06:00 daily, memo 08:00 Mondays)
@@ -115,8 +118,20 @@ Three things the decomposition is deliberately shaped around:
   (retrying it all night burns shared quota and can never succeed); Meta's own
   throttling is a `RetryableError` with a real delay.
 
+## Connect flow
+
+`/api/meta/connect` -> Meta -> `/api/meta/callback` -> `/connect` picker ->
+`/api/meta/link`. Two details worth keeping:
+
+- The org comes from the **signed state**, not the session. A user may switch
+  orgs in another tab mid-flow, and binding the account to whichever org is
+  active on return is how accounts land in the wrong tenant.
+- The exchanged token goes straight into `pending_connections` sealed. The
+  browser only ever holds an opaque id — never a live Meta credential.
+
 ## Not yet wired
 
-- **App shell.** No pages yet — the memo reader, connect flow and account list.
+- **Markdown rendering.** Memos render as preformatted text. A renderer is the
+  obvious next step; half-parsed markdown would be worse than none.
 - **Delivery.** Memos are stored, not sent. Slack vs in-app is still open.
 - **Creative sync.** `creatives` table exists; nothing populates it.
