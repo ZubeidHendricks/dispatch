@@ -28,7 +28,9 @@ src/lib/meta/oauth.ts      Connect flow, ads_read only, token expiry tracking
 src/lib/agent/schema.ts    Closed finding set + citation shape
 src/lib/agent/tools.ts     Five read-only, tenant-bound tools
 src/lib/agent/memo.ts      Two-pass generation + citation validation
-src/workflows/             Nightly sync, weekly memo
+src/workflows/             Durable workflows: nightly sync, weekly memo
+src/app/api/cron/          Fan-out routes that start the runs
+vercel.json                Cron schedule (sync 06:00 daily, memo 08:00 Mondays)
 ```
 
 ## Setup
@@ -91,11 +93,30 @@ people outside the customer's org. `tools.ts` fences everything Meta-sourced and
 binds tenant scope in the closure — the model has no vocabulary for supplying an
 org id. Keep it that way.
 
+## Workflows
+
+Both jobs run on the Workflow DevKit. Each ad-account level is its own step, so
+an ad-level timeout retries alone instead of re-running pulls already paid for.
+
+```bash
+npx workflow web            # run inspector
+npx workflow inspect runs
+```
+
+Three things the decomposition is deliberately shaped around:
+
+- **Tokens never cross a step boundary.** Step arguments and return values are
+  persisted into the durable run record, so each step loads and decrypts its own
+  credential rather than accepting a live Meta token as a parameter.
+- **No clock reads in workflow context.** `new Date()` is non-deterministic on
+  replay — it would silently report on a different window than the steps pulled.
+  Windows resolve in a step, or in the cron route before `start()`.
+- **Retry policy matches the failure.** A revoked token is a `FatalError`
+  (retrying it all night burns shared quota and can never succeed); Meta's own
+  throttling is a `RetryableError` with a real delay.
+
 ## Not yet wired
 
-- **WDK wrapper.** `src/workflows/*` are written as discrete retryable steps but
-  are plain functions; wrap them against the current Vercel Workflow API rather
-  than a guessed signature.
 - **App shell.** No pages yet — the memo reader, connect flow and account list.
 - **Delivery.** Memos are stored, not sent. Slack vs in-app is still open.
 - **Creative sync.** `creatives` table exists; nothing populates it.

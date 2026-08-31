@@ -1,3 +1,4 @@
+import { FatalError, RetryableError } from "workflow";
 import { withOrg, withSystem } from "@/lib/db";
 import { open } from "@/lib/crypto";
 import { MetaClient, MetaApiError } from "@/lib/meta/client";
@@ -6,14 +7,20 @@ import { fetchInsights, type Level } from "@/lib/meta/insights";
 /**
  * Nightly sync for one ad account.
  *
- * Written as discrete, individually retryable steps so this can be wrapped in a
- * Vercel Workflow (WDK) run without restructuring — a 40-brand agency's nightly
- * sync *will* partially fail, and re-running the whole account because one level
- * timed out wastes shared app quota we don't have to spare.
+ * Each level is its own step, so an ad-level timeout retries on its own instead
+ * of re-running campaign and ad set pulls we already paid for — Meta's quota is
+ * app-wide and shared across every customer, so wasted calls are expensive to
+ * everyone, not just this account.
  *
- * NOTE: the WDK wrapper is deliberately not written here. Wrap each `step*`
- * function as a workflow step against the current WDK API rather than trusting
- * a guessed signature.
+ * Two constraints shape the decomposition:
+ *
+ *  1. Step arguments and return values are persisted into the durable run
+ *     record. Decrypted access tokens therefore never cross a step boundary —
+ *     each step loads and decrypts its own. The extra read is worth not writing
+ *     live Meta credentials into workflow storage.
+ *  2. MetaClient is a class instance and isn't serializable, so it can't be
+ *     constructed once and passed around. Each step builds its own and returns
+ *     a call count for the workflow to total.
  */
 
 const LEVELS: Level[] = ["campaign", "adset", "ad"];
@@ -29,46 +36,56 @@ export interface SyncResult {
   error?: string;
 }
 
-export async function syncAccount(adAccountId: string): Promise<SyncResult> {
-  const account = await loadAccount(adAccountId);
-  const runId = await startRun(account.orgId, adAccountId);
+export async function syncAccountWorkflow(adAccountId: string): Promise<SyncResult> {
+  "use workflow";
 
-  const client = new MetaClient(account.accessToken, account.metaActId);
+  const { since, until } = await resolveWindow();
+  const runId = await startRun(adAccountId);
+
+  let calls = 0;
   let rows = 0;
 
   try {
-    const { since, until } = window();
-
-    await stepEntities(client, account, LEVELS);
     for (const level of LEVELS) {
-      rows += await stepInsights(client, account, level, since, until);
+      const entityResult = await syncEntities(adAccountId, level);
+      calls += entityResult.calls;
     }
 
-    await finishRun(runId, "ok", client.calls, rows);
-    await touchSynced(adAccountId);
-    return { adAccountId, calls: client.calls, rowsUpserted: rows, status: "ok" };
+    for (const level of LEVELS) {
+      const insightResult = await syncInsights(adAccountId, level, since, until);
+      calls += insightResult.calls;
+      rows += insightResult.rows;
+    }
+
+    await finishRun(runId, adAccountId, "ok", calls, rows);
+    return { adAccountId, calls, rowsUpserted: rows, status: "ok" };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-
-    // A dead token isn't a transient failure — retrying it all night just burns
-    // quota. Flag it so the UI can ask for a reconnect and the cron skips it.
-    if (err instanceof MetaApiError && err.needsReconnect) {
-      await markNeedsReconnect(adAccountId, message);
-    }
-
-    await finishRun(runId, "failed", client.calls, rows, message);
-    return { adAccountId, calls: client.calls, rowsUpserted: rows, status: "failed", error: message };
+    await finishRun(runId, adAccountId, "failed", calls, rows, message);
+    return { adAccountId, calls, rowsUpserted: rows, status: "failed", error: message };
   }
 }
 
-// ------------------------------------------------------------------- steps --
+// -------------------------------------------------------------------- steps --
 
-async function stepEntities(
-  client: MetaClient,
-  account: Account,
-  levels: Level[],
-): Promise<void> {
-  for (const level of levels) {
+/**
+ * Dates are resolved in a step, not inline in the workflow.
+ * `new Date()` in workflow context is non-deterministic: on replay it would
+ * produce a different window than the one the earlier steps actually pulled.
+ */
+async function resolveWindow(): Promise<{ since: string; until: string }> {
+  "use step";
+  const until = new Date();
+  const since = new Date(until.getTime() - LOOKBACK_DAYS * 86_400_000);
+  return { since: iso(since), until: iso(until) };
+}
+
+async function syncEntities(adAccountId: string, level: Level): Promise<{ calls: number }> {
+  "use step";
+  const account = await loadAccount(adAccountId);
+  const client = new MetaClient(account.accessToken, account.metaActId);
+
+  try {
     const edge = level === "adset" ? "adsets" : `${level}s`;
     const page = await client.get<{
       data: Array<{
@@ -115,46 +132,116 @@ async function stepEntities(
         );
       }
     });
+
+    return { calls: client.calls };
+  } catch (err) {
+    throw await classify(err, adAccountId);
   }
 }
 
-async function stepInsights(
-  client: MetaClient,
-  account: Account,
+async function syncInsights(
+  adAccountId: string,
   level: Level,
   since: string,
   until: string,
-): Promise<number> {
-  const rows = await fetchInsights(client, account.metaActId, level, since, until);
+): Promise<{ calls: number; rows: number }> {
+  "use step";
+  const account = await loadAccount(adAccountId);
+  const client = new MetaClient(account.accessToken, account.metaActId);
 
-  await withOrg(account.orgId, async (sql) => {
-    for (const r of rows) {
-      if (!r.entityId) continue;
-      await sql.query(
-        `insert into insights_daily
-           (org_id, ad_account_id, level, entity_id, date, spend, impressions,
-            clicks, reach, conversions, conversion_value, currency)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-         on conflict (ad_account_id, level, entity_id, date) do update set
-           spend = excluded.spend,
-           impressions = excluded.impressions,
-           clicks = excluded.clicks,
-           reach = excluded.reach,
-           conversions = excluded.conversions,
-           conversion_value = excluded.conversion_value`,
-        [
-          account.orgId, account.id, level, r.entityId, r.date,
-          r.spend, r.impressions, r.clicks, r.reach,
-          r.conversions, r.conversionValue, account.currency,
-        ],
-      );
+  try {
+    const rows = await fetchInsights(client, account.metaActId, level, since, until);
+
+    await withOrg(account.orgId, async (sql) => {
+      for (const r of rows) {
+        if (!r.entityId) continue;
+        await sql.query(
+          `insert into insights_daily
+             (org_id, ad_account_id, level, entity_id, date, spend, impressions,
+              clicks, reach, conversions, conversion_value, currency)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+           on conflict (ad_account_id, level, entity_id, date) do update set
+             spend = excluded.spend,
+             impressions = excluded.impressions,
+             clicks = excluded.clicks,
+             reach = excluded.reach,
+             conversions = excluded.conversions,
+             conversion_value = excluded.conversion_value`,
+          [
+            account.orgId, account.id, level, r.entityId, r.date,
+            r.spend, r.impressions, r.clicks, r.reach,
+            r.conversions, r.conversionValue, account.currency,
+          ],
+        );
+      }
+    });
+
+    return { calls: client.calls, rows: rows.length };
+  } catch (err) {
+    throw await classify(err, adAccountId);
+  }
+}
+
+async function startRun(adAccountId: string): Promise<string> {
+  "use step";
+  return withSystem(async (client) => {
+    const { rows } = await client.query<{ id: string }>(
+      `insert into sync_runs (org_id, ad_account_id)
+         select org_id, id from ad_accounts where id = $1
+       returning id`,
+      [adAccountId],
+    );
+    const row = rows[0];
+    if (!row) throw new FatalError(`Ad account ${adAccountId} not found`);
+    return row.id;
+  });
+}
+
+async function finishRun(
+  runId: string,
+  adAccountId: string,
+  status: "ok" | "failed",
+  calls: number,
+  rows: number,
+  error?: string,
+): Promise<void> {
+  "use step";
+  await withSystem(async (client) => {
+    await client.query(
+      `update sync_runs set status = $2, api_calls = $3, rows_upserted = $4,
+              error = $5, finished_at = now()
+        where id = $1`,
+      [runId, status, calls, rows, error ?? null],
+    );
+    if (status === "ok") {
+      await client.query(`update ad_accounts set last_sync_at = now() where id = $1`, [
+        adAccountId,
+      ]);
     }
   });
-
-  return rows.length;
 }
 
 // ------------------------------------------------------------------ support --
+
+/**
+ * Map Meta's failure modes onto the retry policy.
+ *
+ * A revoked token is fatal: retrying it all night burns shared quota and will
+ * never succeed until a human reconnects. Meta's own throttling is retryable,
+ * but only after a real pause — an immediate retry makes the throttle worse.
+ */
+async function classify(err: unknown, adAccountId: string): Promise<Error> {
+  if (err instanceof MetaApiError) {
+    if (err.needsReconnect) {
+      await markNeedsReconnect(adAccountId, err.message);
+      return new FatalError(`Ad account ${adAccountId} needs reconnect: ${err.message}`);
+    }
+    if (err.isThrottle) {
+      return new RetryableError(`Meta throttled: ${err.message}`, { retryAfter: "10m" });
+    }
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
 
 interface Account {
   id: string;
@@ -178,8 +265,8 @@ async function loadAccount(adAccountId: string): Promise<Account> {
     );
 
     const row = rows[0];
-    if (!row) throw new Error(`Ad account ${adAccountId} not found or not connected`);
-    if (row.needs_reconnect) throw new Error(`Ad account ${adAccountId} needs reconnect`);
+    if (!row) throw new FatalError(`Ad account ${adAccountId} not found or not connected`);
+    if (row.needs_reconnect) throw new FatalError(`Ad account ${adAccountId} needs reconnect`);
 
     return {
       id: row.id,
@@ -189,49 +276,6 @@ async function loadAccount(adAccountId: string): Promise<Account> {
       accessToken: open({ ciphertext: row.ciphertext, iv: row.iv, authTag: row.auth_tag }),
     };
   });
-}
-
-function window(): { since: string; until: string } {
-  const until = new Date();
-  const since = new Date(until.getTime() - LOOKBACK_DAYS * 86_400_000);
-  return { since: iso(since), until: iso(until) };
-}
-
-function iso(d: Date): string {
-  return d.toISOString().slice(0, 10);
-}
-
-async function startRun(orgId: string, adAccountId: string): Promise<string> {
-  return withSystem(async (client) => {
-    const { rows } = await client.query<{ id: string }>(
-      `insert into sync_runs (org_id, ad_account_id) values ($1, $2) returning id`,
-      [orgId, adAccountId],
-    );
-    return rows[0]!.id;
-  });
-}
-
-async function finishRun(
-  runId: string,
-  status: "ok" | "failed",
-  calls: number,
-  rows: number,
-  error?: string,
-): Promise<void> {
-  await withSystem((client) =>
-    client.query(
-      `update sync_runs set status = $2, api_calls = $3, rows_upserted = $4,
-              error = $5, finished_at = now()
-        where id = $1`,
-      [runId, status, calls, rows, error ?? null],
-    ),
-  );
-}
-
-async function touchSynced(adAccountId: string): Promise<void> {
-  await withSystem((client) =>
-    client.query(`update ad_accounts set last_sync_at = now() where id = $1`, [adAccountId]),
-  );
 }
 
 async function markNeedsReconnect(adAccountId: string, reason: string): Promise<void> {
@@ -245,4 +289,8 @@ async function markNeedsReconnect(adAccountId: string, reason: string): Promise<
       [adAccountId, reason],
     );
   });
+}
+
+function iso(d: Date): string {
+  return d.toISOString().slice(0, 10);
 }

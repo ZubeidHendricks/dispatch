@@ -14,9 +14,11 @@
     "@anthropic-ai/sdk": "^0.110.0",
     "@clerk/nextjs": "^6.0.0",
     "@neondatabase/serverless": "^0.10.0",
+    "@workflow/next": "^4.1.9",
     "next": "^15.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "workflow": "^4.8.5",
     "zod": "^4.5.4"
   },
   "devDependencies": {
